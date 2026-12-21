@@ -697,6 +697,9 @@ static handle     *SelectedWindow;  // Currently selected window in switcher. No
 static handle      Switcher;        // Handle for main window (aka. switcher)
 static handle      DrawingContext;  // Drawing context for double-buffered drawing of switcher window
 static handle      DrawingBitmap;   // Off-screen bitmap used for double-buffered drawing of switcher
+static u32        *DrawingPixels;   // The bitmap's pixels (premultiplied, top-down)
+static i32         DrawingW, DrawingH; // Size of the bitmap in pixels
+static u32         IconGeneration;  // Goes up whenever the app list (and its icons) is rebuilt
 static struct gui  DrawingDims;     // Scaled dimensions of GUI elements. Updated on resize
 static HBRUSH      DrawingBg;       // Window background
 static HBRUSH      SelectionBg;     // Selection background
@@ -733,9 +736,9 @@ static void InitConfig(void)
 		// Appearance
 		.darkmode                = false,
 		.switcherHorzMargin      = 24,
-		.switcherVertMargin      = 32,
-		.iconSize                = 64,
-		.iconHorzMargin          =  8,
+		.switcherVertMargin      = 38,
+		.iconSize                = 128, // Same as the largest macOS switcher icons
+		.iconHorzMargin          = 12,
 		.fontSize                = 16,
 		// Blacklist
 		.blacklist = {
@@ -810,11 +813,12 @@ static void InitSwitcherWindow(handle instance)
 	wcex.hCursor = LoadCursorW(NULL, IDC_ARROW);
 	wcex.lpszClassName = L"cmdtabSwitcher";
 	// TOOLWINDOW so the switcher itself does not appear as an Alt-Tab window (see IsAltTabWindow)
-	Switcher = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, MAKEINTATOM(RegisterClassExW(&wcex)), NULL, 0, 0, 0, 0, 0, NULL, NULL, instance, NULL);
+	Switcher = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED /* Per-pixel transparency */, MAKEINTATOM(RegisterClassExW(&wcex)), NULL, 0, 0, 0, 0, 0, NULL, NULL, instance, NULL);
 	// Clear all window styles for very plain window
 	SetWindowLongW(Switcher, GWL_STYLE, 0);
 	// Rounded window corners
-	DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+	// The rounded shape is drawn by cmdtab itself (see DrawPanel), so Windows must not round or frame it
+	DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_DONOTROUND;
 	DwmSetWindowAttribute(Switcher, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
 }
 
@@ -1105,6 +1109,7 @@ static void UpdateApps(void)
 	i64 start = StartMeasuring();
 	int windowsCount = 0;
 	AppsCount = 0;
+	IconGeneration++; // Icon handles are about to be replaced
 	// Add all running windows on the system to the Apps array, filtering unwanted
 	// windows and grouping them by app
 	// EnumWindows enumerates windows by Z-order, not activation order
@@ -1255,6 +1260,14 @@ static void ResizeSwitcher(void)
 	GetCursorPos(&mousePos);
 	GetMonitorInfoW(MonitorFromPoint(mousePos, MONITOR_DEFAULTTONEAREST), &mi);
 
+	// Shrink the icons when the row would not fit on the monitor, as the Mac does
+	if (AppsCount > 0) {
+		i32 available = (i32)((mi.rcMonitor.right - mi.rcMonitor.left) * 0.92) - 2 * (i32)switcherHorzMargin;
+		i32 perApp = available / (i32)AppsCount - 2 * (i32)iconHorzMargin;
+		if (perApp < 16) perApp = 16;
+		if ((u32)perApp < iconSize) iconSize = perApp;
+	}
+
 	u32   iconsWidth = AppsCount * iconSize;
 	u32 paddingWidth = AppsCount * iconHorzMargin * 2;
 	u32  marginWidth =         2 * switcherHorzMargin;
@@ -1284,32 +1297,624 @@ static void ResizeSwitcher(void)
 		DrawingDims.switcherVertMargin = switcherVertMargin;
 		DrawingDims.selOutline         = scale *  3.5;
 		DrawingDims.selRadius          = scale * 10;
-		DrawingDims.selHorzOff         = scale *  6; // Selection rectangle offset (actual pixel offsets depends on SEL_RADIUS)
+		DrawingDims.selHorzOff         = scale *  9; // Selection rectangle offset (actual pixel offsets depends on SEL_RADIUS)
 		DrawingDims.selVertOff         = scale * 10; // Selection rectangle offset (actual pixel offsets depends on SEL_RADIUS)
 
 		handle context = GetDC(Switcher);
 		DeleteDC(DrawingContext);
 		DrawingContext = CreateCompatibleDC(context);
 		DeleteObject(DrawingBitmap);
-		DrawingBitmap = CreateCompatibleBitmap(context, DrawingDims.drawRect.right - DrawingDims.drawRect.left, DrawingDims.drawRect.bottom - DrawingDims.drawRect.top);
+		// A 32-bit bitmap we can write transparency into
+		DrawingW = DrawingDims.drawRect.right - DrawingDims.drawRect.left;
+		DrawingH = DrawingDims.drawRect.bottom - DrawingDims.drawRect.top;
+		BITMAPINFO bi = {0};
+		bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+		bi.bmiHeader.biWidth = DrawingW;
+		bi.bmiHeader.biHeight = -DrawingH; // Top-down
+		bi.bmiHeader.biPlanes = 1;
+		bi.bmiHeader.biBitCount = 32;
+		bi.bmiHeader.biCompression = BI_RGB;
+		DrawingPixels = NULL;
+		DrawingBitmap = CreateDIBSection(context, &bi, DIB_RGB_COLORS, (void **)&DrawingPixels, NULL, 0);
 		handle oldBitmap = (handle)SelectObject(DrawingContext, DrawingBitmap);
 		DeleteObject(oldBitmap);
 		ReleaseDC(Switcher, context);
 	}
 }
 
+//==============================================================================
+// Mac-style drawing
+//
+// The switcher is drawn by hand into a 32-bit bitmap with real transparency
+// (premultiplied alpha), so Windows can show a blurred, tinted view of the
+// desktop behind it (see InitSwitcherWindow). Fully transparent pixels show
+// only that frosted backdrop.
+//==============================================================================
+
+// Put one premultiplied pixel over another
+static u32 BlendOver(u32 dst, u32 src)
+{
+	u32 sa = src >> 24;
+	if (sa == 255) return src;
+	if (sa == 0) return dst;
+	u32 inv = 255 - sa;
+	u32 rb = (dst & 0x00FF00FF) * inv + 0x00800080;
+	rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF;
+	u32 ag = ((dst >> 8) & 0x00FF00FF) * inv + 0x00800080;
+	ag = ((ag + ((ag >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF;
+	return src + (rb | (ag << 8));
+}
+
+// Premultiplied pixel from a colour (0xRRGGBB) and an opacity 0..1
+static u32 MakePixel(u32 rgb, f32 alpha)
+{
+	if (alpha <= 0) return 0;
+	if (alpha > 1) alpha = 1;
+	u32 a = (u32)(alpha * 255.0f + 0.5f);
+	u32 r = (((rgb >> 16) & 0xFF) * a + 127) / 255;
+	u32 g = (((rgb >>  8) & 0xFF) * a + 127) / 255;
+	u32 b = (((rgb      ) & 0xFF) * a + 127) / 255;
+	return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
+// Filled rounded rectangle with smooth edges
+static void FillRoundRectSmooth(f32 x0, f32 y0, f32 x1, f32 y1, f32 radius, u32 rgb, f32 alpha)
+{
+	if (!DrawingPixels) return;
+	f32 cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+	f32 hx = (x1 - x0) * 0.5f, hy = (y1 - y0) * 0.5f;
+	if (radius > hx) radius = hx;
+	if (radius > hy) radius = hy;
+	i32 px0 = (i32)floorf(x0) - 1, px1 = (i32)ceilf(x1) + 1;
+	i32 py0 = (i32)floorf(y0) - 1, py1 = (i32)ceilf(y1) + 1;
+	if (px0 < 0) px0 = 0;
+	if (py0 < 0) py0 = 0;
+	if (px1 > DrawingW) px1 = DrawingW;
+	if (py1 > DrawingH) py1 = DrawingH;
+	for (i32 y = py0; y < py1; y++) {
+		for (i32 x = px0; x < px1; x++) {
+			// Distance from the pixel centre to the edge of the shape (negative inside)
+			f32 qx = fabsf((x + 0.5f) - cx) - (hx - radius);
+			f32 qy = fabsf((y + 0.5f) - cy) - (hy - radius);
+			f32 ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+			f32 inside = qx > qy ? qx : qy;
+			if (inside > 0) inside = 0;
+			f32 distance = sqrtf(ox * ox + oy * oy) + inside - radius;
+			f32 coverage = 0.5f - distance;
+			if (coverage <= 0) continue;
+			if (coverage > 1) coverage = 1;
+			u32 *p = &DrawingPixels[y * DrawingW + x];
+			*p = BlendOver(*p, MakePixel(rgb, alpha * coverage));
+		}
+	}
+}
+
+// One cached icon, already scaled to the size it is drawn at
+struct iconimage {
+	HICON icon;
+	i32 size;
+	u32 *pixels; // size * size premultiplied pixels
+};
+static struct iconimage IconImages[128];
+static i32 IconImagesCount;
+static u32 IconImagesGeneration;
+
+// Read an icon at its native size as premultiplied pixels. The icon is drawn once on black and
+// once on white: the difference between the two gives the true opacity of every pixel, whatever
+// kind of icon it is. Returns the native size, or 0 on failure. 'out' is owned by this function.
+static i32 ReadIconPixels(HICON icon, u32 **out)
+{
+	static HDC scratchDC;
+	static HBITMAP scratchBitmap;
+	static u32 *scratchPixels;
+	static u32 *onBlack;
+	static i32 scratchSize;
+
+	i32 native = 256;
+	ICONINFO iconInfo = {0};
+	if (GetIconInfo(icon, &iconInfo)) {
+		BITMAP bm = {0};
+		if (iconInfo.hbmColor && GetObjectW(iconInfo.hbmColor, sizeof bm, &bm) && bm.bmWidth > 0) {
+			native = bm.bmWidth;
+		}
+		if (iconInfo.hbmColor) DeleteObject(iconInfo.hbmColor);
+		if (iconInfo.hbmMask) DeleteObject(iconInfo.hbmMask);
+	}
+	if (native > 1024) native = 1024;
+
+	if (!scratchDC || scratchSize != native) {
+		if (scratchDC) DeleteDC(scratchDC);
+		if (scratchBitmap) DeleteObject(scratchBitmap);
+		free(onBlack);
+		onBlack = NULL;
+		BITMAPINFO bi = {0};
+		bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+		bi.bmiHeader.biWidth = native;
+		bi.bmiHeader.biHeight = -native; // Top-down
+		bi.bmiHeader.biPlanes = 1;
+		bi.bmiHeader.biBitCount = 32;
+		bi.bmiHeader.biCompression = BI_RGB;
+		scratchDC = CreateCompatibleDC(NULL);
+		scratchBitmap = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&scratchPixels, NULL, 0);
+		onBlack = malloc((size_t)native * native * sizeof *onBlack);
+		if (!scratchDC || !scratchBitmap || !onBlack) {
+			if (scratchDC) DeleteDC(scratchDC);
+			if (scratchBitmap) DeleteObject(scratchBitmap);
+			free(onBlack);
+			scratchDC = NULL;
+			scratchBitmap = NULL;
+			onBlack = NULL;
+			scratchSize = 0;
+			return 0;
+		}
+		SelectObject(scratchDC, scratchBitmap);
+		scratchSize = native;
+	}
+
+	size_t count = (size_t)native * native;
+	memset(scratchPixels, 0x00, count * sizeof *scratchPixels);
+	DrawIconEx(scratchDC, 0, 0, icon, native, native, 0, NULL, DI_NORMAL);
+	GdiFlush();
+	memcpy(onBlack, scratchPixels, count * sizeof *scratchPixels);
+	memset(scratchPixels, 0xFF, count * sizeof *scratchPixels);
+	DrawIconEx(scratchDC, 0, 0, icon, native, native, 0, NULL, DI_NORMAL);
+	GdiFlush();
+
+	for (size_t i = 0; i < count; i++) {
+		u32 k = onBlack[i], w = scratchPixels[i];
+		// Opacity, taken from the channel that shows it most clearly
+		i32 ar = 255 - (i32)(((w >> 16) & 0xFF) - ((k >> 16) & 0xFF));
+		i32 ag = 255 - (i32)(((w >>  8) & 0xFF) - ((k >>  8) & 0xFF));
+		i32 ab = 255 - (i32)(((w      ) & 0xFF) - ((k      ) & 0xFF));
+		i32 a = ar > ag ? ar : ag;
+		if (ab > a) a = ab;
+		if (a < 0) a = 0;
+		if (a > 255) a = 255;
+		// Colour over black is already premultiplied
+		onBlack[i] = ((u32)a << 24) | (k & 0x00FFFFFF);
+	}
+	*out = onBlack;
+	return native;
+}
+
+// Scale a square of premultiplied pixels. Shrinking averages every source pixel that falls
+// under a destination pixel; enlarging blends the four nearest source pixels.
+static void ScalePixels(u32 *src, i32 srcStride, i32 srcSize, u32 *dst, i32 dstSize)
+{
+	if (srcSize >= dstSize) {
+		f32 step = (f32)srcSize / dstSize;
+		for (i32 dy = 0; dy < dstSize; dy++) {
+			f32 sy0 = dy * step, sy1 = sy0 + step;
+			for (i32 dx = 0; dx < dstSize; dx++) {
+				f32 sx0 = dx * step, sx1 = sx0 + step;
+				f32 sum[4] = {0}, total = 0;
+				for (i32 sy = (i32)sy0; sy < srcSize && sy < sy1; sy++) {
+					f32 wy = (sy + 1 < sy1 ? sy + 1 : sy1) - (sy > sy0 ? sy : sy0);
+					if (wy <= 0) continue;
+					for (i32 sx = (i32)sx0; sx < srcSize && sx < sx1; sx++) {
+						f32 wx = (sx + 1 < sx1 ? sx + 1 : sx1) - (sx > sx0 ? sx : sx0);
+						if (wx <= 0) continue;
+						f32 weight = wx * wy;
+						u32 p = src[sy * srcStride + sx];
+						sum[0] += weight * ((p      ) & 0xFF);
+						sum[1] += weight * ((p >>  8) & 0xFF);
+						sum[2] += weight * ((p >> 16) & 0xFF);
+						sum[3] += weight * ((p >> 24)       );
+						total += weight;
+					}
+				}
+				if (total <= 0) total = 1;
+				u32 b = (u32)(sum[0] / total + 0.5f), g = (u32)(sum[1] / total + 0.5f);
+				u32 r = (u32)(sum[2] / total + 0.5f), a = (u32)(sum[3] / total + 0.5f);
+				dst[dy * dstSize + dx] = (a << 24) | (r << 16) | (g << 8) | b;
+			}
+		}
+	} else {
+		f32 step = (f32)srcSize / dstSize;
+		for (i32 dy = 0; dy < dstSize; dy++) {
+			f32 fy = (dy + 0.5f) * step - 0.5f;
+			if (fy < 0) fy = 0;
+			i32 y0 = (i32)fy, y1 = y0 + 1 < srcSize ? y0 + 1 : y0;
+			f32 ty = fy - y0;
+			for (i32 dx = 0; dx < dstSize; dx++) {
+				f32 fx = (dx + 0.5f) * step - 0.5f;
+				if (fx < 0) fx = 0;
+				i32 x0 = (i32)fx, x1 = x0 + 1 < srcSize ? x0 + 1 : x0;
+				f32 tx = fx - x0;
+				u32 p00 = src[y0 * srcStride + x0], p01 = src[y0 * srcStride + x1];
+				u32 p10 = src[y1 * srcStride + x0], p11 = src[y1 * srcStride + x1];
+				u32 result = 0;
+				for (i32 shift = 0; shift < 32; shift += 8) {
+					f32 top = ((p00 >> shift) & 0xFF) * (1 - tx) + ((p01 >> shift) & 0xFF) * tx;
+					f32 bottom = ((p10 >> shift) & 0xFF) * (1 - tx) + ((p11 >> shift) & 0xFF) * tx;
+					result |= (u32)(top * (1 - ty) + bottom * ty + 0.5f) << shift;
+				}
+				dst[dy * dstSize + dx] = result;
+			}
+		}
+	}
+}
+
+// Scaled pixels for an icon, from the cache or made now. Returns NULL on failure
+static u32 *GetIconImage(HICON icon, i32 size)
+{
+	if (!icon || size <= 0) return NULL;
+
+	// The app list was rebuilt (UpdateApps), so every icon handle is new: start over
+	if (IconImagesGeneration != IconGeneration || IconImagesCount >= countof(IconImages)) {
+		for (i32 i = 0; i < IconImagesCount; i++) free(IconImages[i].pixels);
+		IconImagesCount = 0;
+		IconImagesGeneration = IconGeneration;
+	}
+	for (i32 i = 0; i < IconImagesCount; i++) {
+		if (IconImages[i].icon == icon && IconImages[i].size == size) {
+			return IconImages[i].pixels;
+		}
+	}
+
+	u32 *native = NULL;
+	i32 nativeSize = ReadIconPixels(icon, &native);
+	if (!nativeSize) return NULL;
+
+	// An app that ships only a small icon gets it in the top-left corner of the big frame.
+	// Measure the drawn area and scale only that corner
+	i32 extent = 0;
+	for (i32 row = 0; row < nativeSize; row++) {
+		for (i32 col = nativeSize - 1; col >= 0; col--) {
+			if (native[row * nativeSize + col] >> 24) {
+				if (col + 1 > extent) extent = col + 1;
+				if (row + 1 > extent) extent = row + 1;
+				break;
+			}
+		}
+	}
+	i32 source = (extent > 0 && extent <= nativeSize / 2) ? extent : nativeSize;
+
+	u32 *pixels = malloc((size_t)size * size * sizeof *pixels);
+	if (!pixels) return NULL;
+	ScalePixels(native, nativeSize, source, pixels, size);
+
+	IconImages[IconImagesCount].icon = icon;
+	IconImages[IconImagesCount].size = size;
+	IconImages[IconImagesCount].pixels = pixels;
+	IconImagesCount++;
+	return pixels;
+}
+
+static void DrawIconImage(HICON icon, i32 x, i32 y, i32 size)
+{
+	u32 *pixels = GetIconImage(icon, size);
+	if (!pixels || !DrawingPixels) return;
+	for (i32 row = 0; row < size; row++) {
+		i32 dy = y + row;
+		if (dy < 0 || dy >= DrawingH) continue;
+		for (i32 col = 0; col < size; col++) {
+			i32 dx = x + col;
+			if (dx < 0 || dx >= DrawingW) continue;
+			u32 *p = &DrawingPixels[dy * DrawingW + dx];
+			*p = BlendOver(*p, pixels[row * size + col]);
+		}
+	}
+}
+
+// App name in white, centred on 'centerX' and kept inside the panel
+static void DrawLabel(u16 *text, i32 centerX, i32 top, i32 height, i32 sidePad)
+{
+	static HFONT font;
+	static i32 fontPixels;
+	static HDC labelDC;
+	static HBITMAP labelBitmap;
+	static u32 *labelPixels;
+	static i32 labelW, labelH;
+
+	if (!DrawingPixels || height <= 0) return;
+
+	i32 wantedPixels = (i32)(DrawingDims.drawScale * Config.fontSize * 0.9f + 0.5f);
+	if (!font || fontPixels != wantedPixels) {
+		if (font) DeleteObject(font);
+		// Greyscale smoothing, not ClearType: coloured fringes are wrong on a see-through panel
+		font = CreateFontW(-wantedPixels, 0, 0, 0, FW_MEDIUM, false, false, false, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+			CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+		fontPixels = wantedPixels;
+	}
+	if (!labelDC || labelW != DrawingW || labelH != height) {
+		if (labelDC) DeleteDC(labelDC);
+		if (labelBitmap) DeleteObject(labelBitmap);
+		BITMAPINFO bi = {0};
+		bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+		bi.bmiHeader.biWidth = DrawingW;
+		bi.bmiHeader.biHeight = -height; // Top-down
+		bi.bmiHeader.biPlanes = 1;
+		bi.bmiHeader.biBitCount = 32;
+		bi.bmiHeader.biCompression = BI_RGB;
+		labelDC = CreateCompatibleDC(NULL);
+		labelBitmap = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&labelPixels, NULL, 0);
+		if (!labelDC || !labelBitmap) {
+			if (labelDC) DeleteDC(labelDC);
+			labelDC = NULL;
+			labelBitmap = NULL;
+			return;
+		}
+		SelectObject(labelDC, labelBitmap);
+		labelW = DrawingW;
+		labelH = height;
+	}
+
+	// White text on black: the brightness of each pixel is then how much of it the text covers
+	memset(labelPixels, 0, (size_t)labelW * labelH * sizeof *labelPixels);
+	HFONT oldFont = (HFONT)SelectObject(labelDC, font);
+	SetTextColor(labelDC, RGB(255, 255, 255));
+	SetBkMode(labelDC, TRANSPARENT);
+
+	RECT measured = {0};
+	DrawTextW(labelDC, text, -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+	i32 textW = (measured.right - measured.left) + 4;
+	i32 maxW = labelW - 2 * sidePad;
+	if (textW > maxW) textW = maxW;
+	i32 left = centerX - textW / 2;
+	if (left + textW > labelW - sidePad) left = labelW - sidePad - textW;
+	if (left < sidePad) left = sidePad;
+
+	RECT textRect = {left, 0, left + textW, labelH};
+	DrawTextW(labelDC, text, -1, &textRect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+	GdiFlush();
+	SelectObject(labelDC, oldFont);
+
+	for (i32 row = 0; row < labelH; row++) {
+		i32 dy = top + row;
+		if (dy < 0 || dy >= DrawingH) continue;
+		for (i32 col = left; col < left + textW && col < labelW; col++) {
+			u32 coverage = (labelPixels[row * labelW + col] >> 8) & 0xFF;
+			if (!coverage) continue;
+			u32 *p = &DrawingPixels[dy * DrawingW + col];
+			*p = BlendOver(*p, MakePixel(0xFFFFFF, coverage / 255.0f * 0.96f));
+		}
+	}
+}
+
+// --- Frosted backdrop -------------------------------------------------------
+// Windows' own blur-behind turns into a flat colour when "Transparency effects" is off in
+// Settings, so the frosted look is made here instead: just before the switcher appears, the
+// strip of screen behind it is copied, then blurred, made a little more colourful and put under
+// a dark tint. The switcher is only up for a moment, so a still copy is enough.
+
+static u32 *BackdropPixels;                 // Copy of the screen strip behind the switcher
+static i32  BackdropX, BackdropY;           // Where that strip is on screen
+static i32  BackdropW, BackdropH;
+static u32  BackdropSerial;                 // Goes up with every new copy
+static u32 *PanelPixels;                    // Finished panel background, same size as the switcher
+static i32  PanelW, PanelH;
+static RECT PanelRect;                      // Screen rect and copy the panel background was made for
+static u32  PanelSerial;
+
+static void CaptureBackdrop(void)
+{
+	static HDC captureDC;
+	static HBITMAP captureBitmap;
+
+	RECT panel = DrawingDims.drawRect;
+	if (panel.right <= panel.left || panel.bottom <= panel.top) return;
+
+	MONITORINFO mi = {.cbSize = sizeof mi};
+	GetMonitorInfoW(MonitorFromRect(&panel, MONITOR_DEFAULTTONEAREST), &mi);
+	i32 margin = (i32)(DrawingDims.drawScale * 96);
+	i32 x = mi.rcMonitor.left, w = mi.rcMonitor.right - mi.rcMonitor.left;
+	i32 y = panel.top - margin, h = (panel.bottom - panel.top) + 2 * margin;
+	if (y < mi.rcMonitor.top) y = mi.rcMonitor.top;
+	if (y + h > mi.rcMonitor.bottom) h = mi.rcMonitor.bottom - y;
+	if (w <= 0 || h <= 0) return;
+
+	if (!captureDC || w != BackdropW || h != BackdropH) {
+		if (captureDC) DeleteDC(captureDC);
+		if (captureBitmap) DeleteObject(captureBitmap);
+		BITMAPINFO bi = {0};
+		bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+		bi.bmiHeader.biWidth = w;
+		bi.bmiHeader.biHeight = -h; // Top-down
+		bi.bmiHeader.biPlanes = 1;
+		bi.bmiHeader.biBitCount = 32;
+		bi.bmiHeader.biCompression = BI_RGB;
+		BackdropPixels = NULL;
+		captureDC = CreateCompatibleDC(NULL);
+		captureBitmap = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&BackdropPixels, NULL, 0);
+		if (!captureDC || !captureBitmap) {
+			if (captureDC) DeleteDC(captureDC);
+			captureDC = NULL;
+			captureBitmap = NULL;
+			BackdropPixels = NULL;
+			BackdropW = BackdropH = 0;
+			return;
+		}
+		SelectObject(captureDC, captureBitmap);
+		BackdropW = w;
+		BackdropH = h;
+	}
+
+	HDC screen = GetDC(NULL);
+	BitBlt(captureDC, 0, 0, w, h, screen, x, y, SRCCOPY);
+	ReleaseDC(NULL, screen);
+	GdiFlush();
+	BackdropX = x;
+	BackdropY = y;
+	BackdropSerial++;
+}
+
+// One pass of a box blur along rows (or columns, when 'step' is the row length)
+static void BoxBlurLines(u32 *src, u32 *dst, i32 lines, i32 length, i32 lineStep, i32 step, i32 radius)
+{
+	i32 window = 2 * radius + 1;
+	for (i32 line = 0; line < lines; line++) {
+		u32 *in = src + (iz)line * lineStep;
+		u32 *out = dst + (iz)line * lineStep;
+		u32 sumR = 0, sumG = 0, sumB = 0;
+		for (i32 k = -radius; k <= radius; k++) {
+			i32 at = k < 0 ? 0 : (k >= length ? length - 1 : k);
+			u32 p = in[(iz)at * step];
+			sumR += (p >> 16) & 0xFF;
+			sumG += (p >> 8) & 0xFF;
+			sumB += p & 0xFF;
+		}
+		for (i32 i = 0; i < length; i++) {
+			out[(iz)i * step] = 0xFF000000 | ((sumR / window) << 16) | ((sumG / window) << 8) | (sumB / window);
+			i32 leave = i - radius, enter = i + radius + 1;
+			if (leave < 0) leave = 0;
+			if (enter >= length) enter = length - 1;
+			u32 a = in[(iz)leave * step], b = in[(iz)enter * step];
+			sumR += ((b >> 16) & 0xFF) - ((a >> 16) & 0xFF);
+			sumG += ((b >> 8) & 0xFF) - ((a >> 8) & 0xFF);
+			sumB += (b & 0xFF) - (a & 0xFF);
+		}
+	}
+}
+
+// Make the panel background for the switcher's current place and size (cached until either changes)
+static void BuildPanelBackground(void)
+{
+	static u32 *work[2];
+	static i32 workW, workH;
+
+	if (PanelPixels && PanelW == DrawingW && PanelH == DrawingH && PanelSerial == BackdropSerial && EqualRect(&PanelRect, &DrawingDims.drawRect)) {
+		return;
+	}
+	if (PanelW != DrawingW || PanelH != DrawingH || !PanelPixels) {
+		free(PanelPixels);
+		PanelPixels = malloc((size_t)DrawingW * DrawingH * sizeof *PanelPixels);
+		PanelW = DrawingW;
+		PanelH = DrawingH;
+		if (!PanelPixels) return;
+	}
+	PanelRect = DrawingDims.drawRect;
+	PanelSerial = BackdropSerial;
+
+	const f32 tintR = 30, tintG = 30, tintB = 33; // Dark panel colour
+	const f32 tint = 0.36f;                        // How much of it covers dark screen content
+	const f32 saturation = 1.35f;
+
+	if (!BackdropPixels) {
+		// Nothing was copied from the screen: plain dark panel
+		u32 solid = 0xFF000000 | ((u32)tintR << 16) | ((u32)tintG << 8) | (u32)tintB;
+		for (iz i = 0; i < (iz)PanelW * PanelH; i++) PanelPixels[i] = solid;
+		return;
+	}
+
+	// Blur a region a little larger than the panel, so its edges take in what is just outside
+	i32 radius = (i32)(DrawingDims.drawScale * 12);
+	if (radius < 1) radius = 1;
+	i32 margin = radius * 3;
+	i32 w = PanelW + 2 * margin, h = PanelH + 2 * margin;
+	if (w != workW || h != workH || !work[0] || !work[1]) {
+		free(work[0]);
+		free(work[1]);
+		work[0] = malloc((size_t)w * h * sizeof(u32));
+		work[1] = malloc((size_t)w * h * sizeof(u32));
+		workW = w;
+		workH = h;
+		if (!work[0] || !work[1]) {
+			free(work[0]);
+			free(work[1]);
+			work[0] = work[1] = NULL;
+			workW = workH = 0;
+			return;
+		}
+	}
+	i32 originX = PanelRect.left - margin - BackdropX;
+	i32 originY = PanelRect.top - margin - BackdropY;
+	for (i32 y = 0; y < h; y++) {
+		i32 sy = originY + y;
+		if (sy < 0) sy = 0;
+		if (sy >= BackdropH) sy = BackdropH - 1;
+		for (i32 x = 0; x < w; x++) {
+			i32 sx = originX + x;
+			if (sx < 0) sx = 0;
+			if (sx >= BackdropW) sx = BackdropW - 1;
+			work[0][(iz)y * w + x] = BackdropPixels[(iz)sy * BackdropW + sx];
+		}
+	}
+	// Three box blurs in each direction come close to a smooth (Gaussian) blur
+	for (i32 pass = 0; pass < 3; pass++) {
+		BoxBlurLines(work[0], work[1], h, w, w, 1, radius); // Along rows
+		BoxBlurLines(work[1], work[0], w, h, 1, w, radius); // Along columns
+	}
+	for (i32 y = 0; y < PanelH; y++) {
+		for (i32 x = 0; x < PanelW; x++) {
+			u32 p = work[0][(iz)(y + margin) * w + (x + margin)];
+			f32 r = (f32)((p >> 16) & 0xFF), g = (f32)((p >> 8) & 0xFF), b = (f32)(p & 0xFF);
+			f32 grey = 0.299f * r + 0.587f * g + 0.114f * b;
+			r = grey + (r - grey) * saturation;
+			g = grey + (g - grey) * saturation;
+			b = grey + (b - grey) * saturation;
+			// Bright screen content gets more of the dark colour, so the panel stays dark enough
+			// for the white app name to read, even over a white page
+			f32 cover = tint + 0.44f * (grey / 255.0f);
+			r = r * (1 - cover) + tintR * cover;
+			g = g * (1 - cover) + tintG * cover;
+			b = b * (1 - cover) + tintB * cover;
+			if (r < 0) r = 0; if (r > 255) r = 255;
+			if (g < 0) g = 0; if (g > 255) g = 255;
+			if (b < 0) b = 0; if (b > 255) b = 255;
+			PanelPixels[(iz)y * PanelW + x] = 0xFF000000 | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+		}
+	}
+}
+
+// Lay down the panel: the frosted background cut to a rounded shape with smooth corners, and a
+// faint light line just inside the edge
+static void DrawPanel(void)
+{
+	BuildPanelBackground();
+	f32 radius = DrawingDims.drawScale * 26;
+	f32 hx = DrawingW * 0.5f, hy = DrawingH * 0.5f;
+	if (radius > hy) radius = hy;
+	for (i32 y = 0; y < DrawingH; y++) {
+		for (i32 x = 0; x < DrawingW; x++) {
+			f32 qx = fabsf((x + 0.5f) - hx) - (hx - radius);
+			f32 qy = fabsf((y + 0.5f) - hy) - (hy - radius);
+			f32 ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+			f32 inside = qx > qy ? qx : qy;
+			if (inside > 0) inside = 0;
+			f32 distance = (ox > 0 && oy > 0 ? sqrtf(ox * ox + oy * oy) : ox + oy) + inside - radius;
+			f32 coverage = 0.5f - distance;
+			u32 *out = &DrawingPixels[(iz)y * DrawingW + x];
+			if (coverage <= 0) {
+				*out = 0;
+				continue;
+			}
+			if (coverage > 1) coverage = 1;
+			u32 p = PanelPixels ? PanelPixels[(iz)y * DrawingW + x] : 0xFF1E1E21;
+			// Edge line: strongest about one pixel inside the edge
+			f32 line = 1.0f - fabsf(distance + 1.0f);
+			if (line > 0) {
+				p = BlendOver(p, MakePixel(0xFFFFFF, 0.22f * line));
+			}
+			if (coverage < 1) {
+				u32 a = (u32)(coverage * 255.0f + 0.5f);
+				u32 r = (((p >> 16) & 0xFF) * a + 127) / 255;
+				u32 g = (((p >> 8) & 0xFF) * a + 127) / 255;
+				u32 b = ((p & 0xFF) * a + 127) / 255;
+				p = (a << 24) | (r << 16) | (g << 8) | b;
+			}
+			*out = p;
+		}
+	}
+}
+
+// Put the finished picture on screen. The switcher is a "layered" window, which lets every
+// pixel carry its own transparency: that is what gives the smooth, large rounded corners
+static void PresentSwitcher(void)
+{
+	if (!Switcher || !DrawingContext || !DrawingPixels) return;
+	GdiFlush();
+	SIZE size = {DrawingW, DrawingH};
+	POINT zero = {0, 0};
+	POINT place = {DrawingDims.drawRect.left, DrawingDims.drawRect.top};
+	BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+	UpdateLayeredWindow(Switcher, NULL, &place, &size, DrawingContext, &zero, 0, &blend, ULW_ALPHA);
+}
+
 static void DrawApp(struct app *app, RECT appRect, RECT windowRect)
 {
-	u32 ICON_WIDTH = DrawingDims.iconSize;
-	u32 ICON_PAD   = DrawingDims.iconHorzMargin;
-
-	u32 SEL_OUTLINE  = DrawingDims.selOutline;
-	u32 SEL_RADIUS   = DrawingDims.selRadius;
-	u32 SEL_HORZ_OFF = DrawingDims.selHorzOff;
-	u32 SEL_VERT_OFF = DrawingDims.selVertOff;
-
-	i32  width = ICON_WIDTH;
-	i32 height = ICON_WIDTH;
+	i32 size = DrawingDims.iconSize;
+	f32 scale = DrawingDims.drawScale;
 
 	bool hasMouseover = MouseApp != NULL;
 	bool hasMousedown = hasMouseover && MouseDown;
@@ -1317,129 +1922,47 @@ static void DrawApp(struct app *app, RECT appRect, RECT windowRect)
 	bool isMouseover = MouseApp == app && app;
 	bool isMousedown = hasMousedown && isMouseover;
 
-	// Select background brush for RoundRect (used to draw selection rectangle background)
-	HBRUSH backgroundBrush;
-	if ((isSelected && !hasMouseover) || isMouseover) {
-		backgroundBrush = SelectionBg;
-	} else {
-		backgroundBrush = DrawingBg;
-	}
-	HBRUSH oldBrush = (HBRUSH)SelectObject(DrawingContext, backgroundBrush);
-
-	// Select foreground pen for RoundRect (used to draw selection rectangle)
-	HPEN foregroundPen;
-	if ((isSelected && !hasMousedown) || isMousedown) {
-		foregroundPen = SelectionOutline;
+	// Highlight behind the icon: a soft, light rounded square, as on the Mac
+	f32 highlight = 0;
+	if (isMousedown) {
+		highlight = 0.30f;
+	} else if (isSelected) {
+		highlight = 0.20f;
 	} else if (isMouseover) {
-		foregroundPen = MouseOutline;
-	} else {
-		foregroundPen = NoneOutline;
+		highlight = 0.10f;
 	}
-	HPEN oldPen = (HPEN)SelectObject(DrawingContext, foregroundPen);
+	if (highlight > 0) {
+		f32 grow = (f32)DrawingDims.selHorzOff;
+		f32 radius = (size + 2 * grow) * 0.19f;
+		FillRoundRectSmooth(appRect.left - grow, appRect.top - grow, appRect.right + grow, appRect.bottom + grow, radius, 0xFFFFFF, highlight);
+	}
 
-	if (isSelected) {
-		// Draw selection rectangle and icon, with selection background and rectangle
-		RoundRect(DrawingContext, appRect.left - SEL_VERT_OFF, appRect.top - SEL_HORZ_OFF, appRect.right + SEL_VERT_OFF, appRect.bottom + SEL_HORZ_OFF, SEL_RADIUS, SEL_RADIUS);
-		DrawIconEx(DrawingContext, appRect.left, appRect.top, app->icon, width, height, 0, backgroundBrush, DI_NORMAL);
-	} else if (isMouseover) {
-		// Draw selection rectangle and icon, with selection background and mouseover rectangle
-		RoundRect(DrawingContext, appRect.left - SEL_VERT_OFF, appRect.top - SEL_HORZ_OFF, appRect.right + SEL_VERT_OFF, appRect.bottom + SEL_HORZ_OFF, SEL_RADIUS, SEL_RADIUS);
-		DrawIconEx(DrawingContext, appRect.left, appRect.top, app->icon, width, height, 0, backgroundBrush, DI_NORMAL);
-	} else {
-		// Draw icon with window background
-		DrawIconEx(DrawingContext, appRect.left, appRect.top, app->icon, width, height, 0, backgroundBrush, DI_NORMAL);
-	}
+	DrawIconImage(app->icon, appRect.left, appRect.top, size);
 
 	if ((isSelected && !hasMouseover) || isMouseover) {
-		// Add window count to app name
-		string title = {0};
-		if (app->windowsCount > 1) {
-			title.length = swprintf(title.text, countof(title.text), L"%ls (%u)", app->title.text, app->windowsCount);
-		} else {
-			title.length = swprintf(title.text, countof(title.text), L"%ls", app->title.text);
-		}
-		if (title.length <= 0) {
-			title.length = -1;
-		}
-
-		// Draw app name
-		u16 *titleText = title.text;
-		RECT titleRect = {0}; // DrawTextW uses a destination rect for drawing
-
-		// Measure text width
-		DrawTextW(DrawingContext, titleText, -1, &titleRect, DT_CALCRECT | DT_SINGLELINE | DT_CENTER | DT_BOTTOM);
-		i32 titleWidth = (titleRect.right - titleRect.left) + 2; // Hmm, measured size seems a teensy bit too small, so +2
-
-		titleRect.left = appRect.left;
-		titleRect.right = appRect.right;
-		titleRect.bottom = windowRect.bottom;
-
-		i32 widthDiff = titleWidth - (titleRect.right - titleRect.left);
-		if (widthDiff > 0) {
-			// titleRect is too small for text, grow the rect
-			titleRect.left  -= (i32)ceil(widthDiff / 2.0);
-			titleRect.right += (i32)floor(widthDiff / 2.0);
-		}
-
-		titleRect.bottom -= ICON_PAD; // *** this lifts the app text up a little ***
-
-		// If the app name, when centered, extends past window bounds, adjust label position to be inside window bounds
-		if (titleRect.right > windowRect.right) {
-			titleRect.left -= (titleRect.right - windowRect.right) + ICON_PAD;
-			titleRect.right = windowRect.right - ICON_PAD;
-		}
-		if (titleRect.left < 0) {
-			titleRect.right += ICON_PAD + abs(titleRect.left);
-			titleRect.left   = ICON_PAD + 0;
-		}
-
-		///* dbg */ FillRect(DrawingContext, &titleRect, CreateSolidBrush(RGB(255, 0, 0))); // Check the size of the text box
-		DrawTextW(DrawingContext, titleText, -1, &titleRect, DT_SINGLELINE | DT_CENTER | DT_BOTTOM);
+		// App name below the icon, in the space under the highlight
+		i32 labelTop = appRect.bottom + (i32)DrawingDims.selHorzOff + (i32)(scale * 2);
+		i32 labelHeight = windowRect.bottom - labelTop - (i32)(scale * 4);
+		DrawLabel(app->title.text, (appRect.left + appRect.right) / 2, labelTop, labelHeight, (i32)(scale * 12));
 	}
 }
 
 static void RedrawSwitcher(void)
 {
-	// TODO Use 'Config.style'
-
-	COLORREF WIN_COLOR_BG = RGB(32, 32, 32); // dark mode?
-	COLORREF TXT_COLOR    = RGB(235, 235, 235);
-	COLORREF SEL_COLOR    = GetAccentColor() & 0x00FFFFFF; // RGB(76, 194, 255); // Sampled from Windows 11 Alt-Tab
-	COLORREF SEL_COLOR_BG = RGB(11, 11, 11); // Sampled from Windows 11 Alt-Tab
-	COLORREF MOUSE_COLOR  = RGB(40, 40, 40); // Sampled from Windows 11 Alt-Tab
-
 	u32 ICON_WIDTH = DrawingDims.iconSize;
 	u32 ICON_PAD   = DrawingDims.iconHorzMargin;
 	u32 HORZ_PAD   = DrawingDims.switcherHorzMargin;
 	u32 VERT_PAD   = DrawingDims.switcherVertMargin;
 
-	u32 SEL_OUTLINE = DrawingDims.selOutline;
-
-	// Init drawing brushes
-	if (!DrawingBg) DrawingBg = CreateSolidBrush(WIN_COLOR_BG);
-	if (!SelectionBg) SelectionBg = CreateSolidBrush(SEL_COLOR_BG);
-	if (!SelectionOutline) SelectionOutline = CreatePen(PS_SOLID, SEL_OUTLINE, SEL_COLOR);
-	if (!MouseOutline) MouseOutline = CreatePen(PS_SOLID, SEL_OUTLINE, MOUSE_COLOR);
-	if (!NoneOutline) NoneOutline = CreatePen(PS_SOLID, SEL_OUTLINE, WIN_COLOR_BG);
-
-	// Select text color & background for DrawTextW (used to draw title text)
-	SetTextColor(DrawingContext, TXT_COLOR);
-	SetBkMode(DrawingContext, TRANSPARENT);
+	if (!DrawingPixels) {
+		return;
+	}
 
 	// Window rect
-	RECT windowRect = {0};
-	GetClientRect(Switcher, &windowRect);
+	RECT windowRect = {0, 0, DrawingW, DrawingH};
 
-	// Fill window background
-	FillRect(DrawingContext, &windowRect, DrawingBg);
-
-	// Select text font for DrawTextW (used to draw title text)
-	HFONT oldFont = (HFONT)SelectObject(DrawingContext, GetStockObject(DEFAULT_GUI_FONT));
-
-	// This is how GDI handles memory?
-	//DeleteObject(oldPen);
-	//DeleteObject(oldBrush);
-	//DeleteObject(oldFont);
+	// Frosted, rounded panel first; everything else goes on top of it
+	DrawPanel();
 
 	RECT selectedRect = {0};
 	RECT mousedownRect = {0};
@@ -1478,12 +2001,11 @@ static void RedrawSwitcher(void)
 	if (SelectedApp) {
 		DrawApp(SelectedApp, selectedRect, windowRect);
 	}
-	if (MouseApp && MouseDown) {
+	if (MouseApp && MouseDown && MouseApp != SelectedApp) {
 		DrawApp(MouseApp, mousedownRect, windowRect);
 	}
 
-	// Invalidate window rectangle
-	RedrawWindow(Switcher, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+	PresentSwitcher();
 }
 
 static struct app *GetAppForPosition(i32 x, i32 y)
@@ -1532,6 +2054,9 @@ static struct app *GetAppForPosition(i32 x, i32 y)
 static void ShowSwitcher(void)
 {
 	///*dbg*/i64 start = StartMeasuring();
+	if (!IsWindowVisible(Switcher)) {
+		CaptureBackdrop(); // Copy the screen behind the switcher while it is still hidden
+	}
 	RedrawSwitcher();
 	///*dbg*/Print(L"RedrawSwitcher %llims elapsed\n", FinishMeasuring(start));
 	ReceiveLastInputEvent();
